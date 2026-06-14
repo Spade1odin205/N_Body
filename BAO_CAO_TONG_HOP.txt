@@ -64,9 +64,8 @@ Cấu trúc dữ liệu: SoA (Structure of Arrays)
   │   ├── io.c                    ← I/O và xuất kết quả
   │   └── main.c                  ← Entry point, CLI
   └── cuda/
-      ├── physics_cuda.cu         ← CUDA Tiled Shared Memory kernel
-      ├── nbody_benchmark_cuda.cu ← Benchmark 4 kịch bản A/B/C/D
-      └── run_cuda_bench.sh       ← Script build & chạy tự động
+      ├── nbody_benchmark_cuda.cu ← Benchmark 6 phiên bản CUDA (V1~V6)
+      └── run_cuda_bench.sh       ← Script build & chạy tự động (auto-detect arch)
 
 
 ================================================================
@@ -212,6 +211,52 @@ Thông số:
 
 
 ================================================================
+  V.2 KẾT QUẢ THỰC NGHIỆM OPENMP
+================================================================
+
+Phần cứng đo: CPU đa nhân
+  - Max threads: 12 | Số bước: 10 | Repeat: 3 (lấy min)
+  - Lệnh: ./nbody benchmark -N 10000 -steps 10
+
+------------------------------------------------------------
+  Kết quả benchmark (N = 10000, Steps = 10)
+------------------------------------------------------------
+
+  Phương pháp              | Time (s)  | Speedup   | Eff%  | GFLOPS
+  -------------------------|-----------|-----------|-------|--------
+  O(N²) Serial (baseline)  |  3.1907   |   1.00x   | 100%  |   3.13
+  BH Serial  1 thread      |  1.3738   |   2.32x*  | 100%  |   7.28
+  BH Parallel  1 thread    |  1.4229   |   0.97x   |  97%  |   7.03
+  BH Parallel  2 threads   |  0.7407   |   1.85x   |  93%  |  13.50
+  BH Parallel  4 threads   |  0.3747   |   3.67x   |  92%  |  26.69
+  BH Parallel  8 threads   |  0.2413   |   5.69x   |  71%  |  41.44  ← TỐT NHẤT
+  BH Parallel 12 threads   |  0.3299   |   4.16x   |  35%  |  30.31
+
+  (* Speedup thuật toán: BH Serial so với O(N²) Serial = 2.32x)
+  (Speedup phần cứng: BH Parallel so với BH Serial 1T)
+
+Nhận xét:
+  - Barnes-Hut (1T) nhanh hơn O(N²) 2.32x: nhờ O(N log N) vs O(N²)
+  - 8 thread tối ưu: speedup 5.69x, hiệu quả 71%
+  - 12 thread giảm hiệu năng: overhead scheduling > lợi ích song song
+    → Số lõi vật lý của CPU là 8, 12 thread = hyperthreading
+  - Hiệu quả giảm dần theo số thread: đặc trưng Amdahl's Law
+    (phần tuần tự: build octree + boundary detection ~ 5%)
+
+Amdahl's Law (s = 5% phần tuần tự):
+  Threads | Lý thuyết | Thực tế
+  --------|-----------|--------
+  1       |   1.00x   |  1.00x
+  2       |   1.90x   |  1.85x
+  4       |   3.48x   |  3.67x
+  8       |   5.93x   |  5.69x
+  12      |   7.74x   |  4.16x  (hyperthreading không hiệu quả)
+  ∞       |  20.00x   |   —
+
+Tổng speedup kết hợp (Thuật toán + Phần cứng):
+  O(N²) Serial → BH 8 threads: 3.1907 / 0.2413 = 13.22x nhanh hơn
+
+================================================================
   VI. PHIÊN BẢN 4 — CUDA GPU
 ================================================================
 
@@ -244,29 +289,49 @@ Giao tiếp CPU↔GPU:
   Lý do: float32 trên GPU nhanh gấp ~2x double64
 
 ------------------------------------------------------------
-  VI.2 nbody_benchmark_cuda.cu — 4 Kernel Variants (Benchmark)
+  VI.2 nbody_benchmark_cuda.cu — 6 Phiên Bản Kernel (Benchmark Toàn Diện)
 ------------------------------------------------------------
 File: cuda/nbody_benchmark_cuda.cu
 
-4 CUDA kernel được so sánh:
+CLI giống OpenMP — hỗ trợ 4 chế độ:
+  ./nbody_cuda_bench all       -N <N> -steps <s> -csv <file>
+  ./nbody_cuda_bench benchmark -N <N> -steps <s>           ← So sánh 6 kernel
+  ./nbody_cuda_bench scale     -N <N> -steps <s>           ← Scale N với V4
+  ./nbody_cuda_bench cpugpu    -N <N> -steps <s>           ← CPU vs GPU
 
-  Kernel 1 — Naive (kernel_naive):
-    Truy cập global memory trực tiếp, không cache
-    Công thức: rsqrtf(r2) * rsqrtf(r2) * rsqrtf(r2)
+6 CUDA kernel được so sánh (tiến triển từng bước):
 
-  Kernel 2 — Shared Memory (kernel_shared<TILE>):
-    Template với TILE size
-    Load tile vào __shared__ → giảm bandwidth ~TILE lần
-    #pragma unroll 8 tăng ILP (Instruction Level Parallelism)
+  V1 — Naive (kernel_v1_naive):
+    Đọc x[j], y[j], z[j] trực tiếp từ global memory
+    Mỗi thread duyệt N hạt → N lần đọc global / thread
+    Baseline — chưa tối ưu bộ nhớ
 
-  Kernel 3 — SoA + __ldg (kernel_soa):
-    __ldg(&x[j]): buộc dùng read-only cache (texture cache)
-    Hiệu quả khi dữ liệu không thay đổi trong kernel
+  V2 — Shared Memory AoS (kernel_v2_shared):
+    Load tile vào __shared__ float4 tile[] (AoS: {x,y,z,mass} gộp)
+    Giảm global memory traffic ~BLOCK_SIZE lần
+    Tái sử dụng dữ liệu trong block
 
-  Kernel 4 — Fast Math (kernel_fastmath):
-    __frsqrt_rn(r2): hardware fast reciprocal sqrt
-    Shared memory 256 + unroll 8
-    Đánh đổi: nhanh hơn nhưng kém chính xác hơn 1 ULP
+  V3 — Shared Memory + SoA (kernel_v3_shared_soa):
+    Thay float4 bằng 4 mảng riêng: xs[], ys[], zs[], ms[]
+    Coalesced load từ global (SoA → SoA trong shared)
+    Tránh bank conflict tiềm ẩn của AoS
+
+  V4 — Tiled Shared Memory + SoA (kernel_v4_tiled_soa<TILE>):
+    TILE là template parameter → compiler biết tại compile-time
+    #pragma unroll 8 → tăng ILP, giảm branch overhead
+    Tối ưu register allocation tốt hơn V3
+    *** NHANH NHẤT trong thực nghiệm ***
+
+  V5 — Tiled SM + SoA + Fast Math (kernel_v5_tiled_fastmath<TILE>):
+    V4 + __frsqrt_rn(r2): hardware reciprocal sqrt
+    Lý thuyết nhanh hơn rsqrtf() nhưng kém chính xác 1 ULP
+    Thực tế: chậm hơn V4 do GTX 1650 bị bandwidth-bound
+
+  V6 — SoA + __ldg (kernel_v6_soa_ldg):
+    Không dùng shared memory
+    __ldg(&x[j]): buộc đọc qua read-only L1 cache
+    Hiệu quả khi N nhỏ (dữ liệu vừa cache) hoặc GPU nhiều L2
+    Tương đương Naive khi N lớn (cache miss nhiều)
 
 
 ================================================================
@@ -277,97 +342,82 @@ Phần cứng đo: NVIDIA GeForce GTX 1650
   - 14 Streaming Multiprocessors
   - VRAM: 3904 MB
   - Compute Capability: sm_75 (Turing)
-  - CUDA 12.0 | Driver 535.309.01
-  - Steps: 10 | Repeat: 3 (lấy min)
+  - Block Size: 256 | Steps: 10 | Repeat: 3 (lấy min)
 
 ------------------------------------------------------------
-  KỊCH BẢN A — Thay đổi N (Block Size = 256, Kernel = Shared)
+  KỊCH BẢN C -- So sánh 6 phiên bản CUDA (N = 50000)
 ------------------------------------------------------------
 
-  N           | Time (ms)  | GFLOPS     | Ghi chú
-  ------------|------------|------------|------------------------
-  1,000       |      0.54  |    185.04  | N nhỏ, GPU chưa bão hòa
-  5,000       |      4.76  |    525.42  | Tải tăng, GFLOPS tăng
-  10,000      |     14.03  |    712.70  | GPU bắt đầu hoạt động tốt
-  50,000      |    248.51  | 1,005.96  | ~1 TFLOPS → GPU bão hòa
-  100,000     |    971.95  | 1,028.85  | Đỉnh hiệu năng, tuyến tính
+  Phiên bản              | Time (ms) | GFLOPS  | Speedup
+  -----------------------|-----------|---------|----------
+  V1  Naive              |   369.24  |  677.05 | 1.00x (baseline)
+  V2  Shared Memory(AoS) |   327.98  |  762.22 | 1.13x
+  V3  Shared Mem + SoA   |   316.16  |  790.71 | 1.17x
+  V4  Tiled SM + SoA     |   314.13  |  795.84 | 1.18x ← TỐT NHẤT
+  V5  Tiled SM+SoA+FM    |   485.37  |  515.06 | 0.76x ← chậm hơn!
+  V6  SoA + __ldg        |   361.59  |  691.37 | 1.02x
 
   Nhận xét:
-  - GFLOPS tăng theo N: GPU cần đủ công việc để ẩn latency
-  - N nhỏ (1000): GPU chạy ở ~18% hiệu năng đỉnh (overhead chiếm đa số)
-  - N lớn (100000): GPU đạt ~1 TFLOPS → hiệu quả cao
+  - V4 (Tiled SM + SoA) nhanh nhất: template TILE + #pragma unroll
+    giúp compiler tối ưu register allocation tốt hơn V3
+  - V2 → V3: SoA trong shared giúp coalesced load (+3.7%)
+  - V5 chậm hơn V1: GTX 1650 bị bandwidth-bound, không compute-bound
+    → __frsqrt_rn() không cải thiện khi bottleneck là memory, không FPU
+  - V6 (__ldg, không shared): chỉ +2% vs Naive vì N=50000 >> cache
+    (texture cache GTX 1650 ~128KB/SM << 50000×4×4 = 800KB)
+  - Kết luận: Shared Memory Tiling + SoA = chiến lược tối ưu nhất
+
+------------------------------------------------------------
+  KỊCH BẢN A -- Scale N với V4 (Tiled SM + SoA)
+------------------------------------------------------------
+
+  N           | Time (ms)  | GFLOPS     | Time tăng
+  ------------|------------|------------|------------------
+  1,000       |      0.45  |    221.93  | x1.00   (GPU chưa bão hòa)
+  5,000       |      3.88  |    643.87  | x8.62
+  10,000      |     14.97  |    667.75  | x33.27
+  50,000      |    311.03  |    803.76  | x690.98 (~1 TFLOPS)
+  100,000     |  1,248.40  |    801.02  | x2773.40
+
+  Nhận xét:
+  - GFLOPS tăng theo N: GPU cần đủ công việc để ẩn memory latency
+  - N nhỏ (1000): GPU chạy ở ~22% hiệu năng đỉnh (overhead chiếm đa số)
+  - N lớn (50000+): GPU đạt ~800 GFLOPS → gần bão hòa bandwidth
   - Thời gian tăng O(N²): đặc trưng của all-pairs algorithm
 
 ------------------------------------------------------------
-  KỊCH BẢN B — Thay đổi Block Size (N = 50000, Kernel = Naive)
+  KỊCH BẢN D -- So sánh CPU Serial vs GPU (N = 10000)
 ------------------------------------------------------------
 
-  Block Size  | Time (ms)  | GFLOPS     | Ghi chú
-  ------------|------------|------------|------------------------
-  32          |    300.49  |    831.97  | Ít thread/block, warp thiếu
-  64          |    295.03  |    847.36  | Cải thiện nhẹ
-  128         |    295.54  |    845.90  | Tương đương 64
-  256         |    288.63  |    866.14  | Điểm tốt phổ biến
-  512         |    278.09  |    898.96  | TỐT NHẤT trên GTX 1650
-  1024        |    321.13  |    778.48  | Quá nhiều thread/block, register spill
+  Thuật toán              | Time (ms)  | Speedup
+  ------------------------|------------|----------
+  CPU Serial              |  4,825.87  |   1.00x  (baseline)
+  CUDA V1 Naive           |     19.31  | 249.93x  ← 250x nhanh hơn
+  CUDA V4 Tiled SM+SoA   |     13.57  | 355.63x  ← 356x nhanh hơn
+
+  >> V1 Speedup vs CPU : 249.9x
+  >> V4 Speedup vs CPU : 355.6x
+  >> V4 Speedup vs V1  : 1.42x
 
   Nhận xét:
-  - Block 512 tối ưu cho GTX 1650 (sm_75)
-  - Block 32: warp divergence cao, SM không đủ warp để ẩn latency
-  - Block 1024: vượt register budget → spill sang local memory → chậm
-  - Dải 128-512: hiệu năng ổn định, khác biệt nhỏ (~8%)
-
-------------------------------------------------------------
-  KỊCH BẢN C — So sánh các phiên bản CUDA (N = 50000)
-------------------------------------------------------------
-
-  Phiên bản        | Time (ms)  | GFLOPS     | Speedup vs Naive
-  -----------------|------------|------------|------------------
-  Naive            |    288.93  |    865.24  | 1.00x (baseline)
-  Shared Memory    |    249.09  | 1,003.63  | 1.16x ← TỐT NHẤT
-  SoA (__ldg)      |    319.34  |    782.86  | 0.90x
-  Fast Math        |    440.37  |    567.69  | 0.66x
-
-  Nhận xét:
-  - Shared Memory thắng: giảm global memory traffic, tile reuse hiệu quả
-  - SoA + __ldg chậm hơn Naive: N=50000 → dữ liệu không vừa cache
-    (texture cache GTX 1650 chỉ ~128KB/SM, 50000*4*4 = ~800KB)
-  - Fast Math chậm nhất: __frsqrt_rn overhead lớn hơn lợi ích
-    ở N này; kernel fastmath dùng block=256 cố định (không linh hoạt)
-  - Kết luận: Shared Memory Tiling là chiến lược tối ưu nhất
-
-------------------------------------------------------------
-  KỊCH BẢN D — So sánh CPU Serial vs GPU (N = 10000)
-------------------------------------------------------------
-
-  Thuật toán       | Time (ms)  | Speedup
-  -----------------|------------|----------
-  CPU Serial       |  4,785.14  |   1.00x  (baseline)
-  CUDA Naive       |     18.14  | 263.80x  ← 263x nhanh hơn
-  CUDA Shared Mem  |     14.69  | 325.75x  ← 325x nhanh hơn
-
-  >> CPU Serial / CUDA Naive    : 263.8x speedup
-  >> CPU Serial / CUDA Optimized: 325.7x speedup
-
-  Nhận xét:
-  - GPU nhanh hơn CPU ~325x: đặc trưng của bài toán embarrassingly parallel
+  - GPU nhanh hơn CPU ~356x: đặc trưng của bài toán embarrassingly parallel
   - CUDA phù hợp tuyệt vời: mỗi hạt i hoàn toàn độc lập
-  - Overhead H2D/D2H transfer được ẩn bởi thời gian kernel lớn
+  - V4 nhanh hơn V1 thêm 42% nhờ shared memory giảm global bandwidth
 
 
 ================================================================
   VIII. PHÂN TÍCH SO SÁNH TỔNG HỢP
 ================================================================
 
-  Phương pháp           | Complexity  | Speedup vs Serial | Ghi chú
-  ----------------------|-------------|-------------------|---------
-  Serial O(N²)          | O(N²)       | 1.00x (baseline)  | Newton 3rd
-  OpenMP All-Pairs      | O(N²)       | ~T×               | T = số thread
-  OpenMP Private Buffer | O(N²)       | ~T×               | Tốt nhất OpenMP
-  Barnes-Hut Serial     | O(N log N)  | ~10-50x*          | Tùy N và θ
-  Barnes-Hut + OpenMP   | O(N log N)  | ~T × algo*        | Tốt nhất CPU
-  CUDA Naive            | O(N²)       | ~264x (N=10000)   | GPU all-pairs
-  CUDA Shared Memory    | O(N²)       | ~326x (N=10000)   | BEST GPU
+  Phương pháp             | Complexity  | Speedup vs Serial | Ghi chú
+  ------------------------|-------------|-------------------|---------
+  Serial O(N²)            | O(N²)       | 1.00x (baseline)  | Newton 3rd
+  OpenMP All-Pairs        | O(N²)       | ~T×               | T = số thread
+  OpenMP Private Buffer   | O(N²)       | ~T×               | Tốt nhất OpenMP
+  Barnes-Hut Serial       | O(N log N)  | ~10-50x*          | Tùy N và θ
+  Barnes-Hut + OpenMP     | O(N log N)  | ~T × algo*        | Tốt nhất CPU
+  CUDA V1 Naive           | O(N²)       | ~250x (N=10000)   | GPU all-pairs
+  CUDA V4 Tiled SM + SoA  | O(N²)       | ~356x (N=10000)   | BEST GPU
 
   (* Speedup thuật toán Barnes-Hut tăng mạnh khi N lớn)
 
@@ -421,10 +471,18 @@ Dùng Makefile:
   make cuda_bench   ← build + chạy CUDA benchmark
 
 Tham số dòng lệnh (CPU):
-  ./nbody benchmark -N 3000 -steps 20 -csv result.csv
-  ./nbody simulate  -N 1000 -steps 200 -init galaxy -threads 4
-  ./nbody verify    -N 2000
-  ./nbody compare   -N 2000 -threads 4
+  ./nbody benchmark  -N 3000 -steps 20 -csv result.csv
+  ./nbody benchmark2 -N 5000 -threads 8
+  ./nbody simulate   -N 1000 -steps 200 -init galaxy -threads 4
+  ./nbody verify     -N 2000
+  ./nbody compare    -N 2000 -threads 4
+
+Tham số dòng lệnh (CUDA):
+  ./cuda/nbody_cuda_bench all       -N 50000 -steps 10 -csv result_cuda.csv
+  ./cuda/nbody_cuda_bench benchmark -N 100000 -steps 5
+  ./cuda/nbody_cuda_bench scale     -N 100000 -steps 10
+  ./cuda/nbody_cuda_bench cpugpu    -N 10000  -steps 10
+  ./cuda/nbody_cuda_bench --help
 
 
 ================================================================
@@ -442,16 +500,22 @@ Dự án đã thực hiện đầy đủ 3 cấp độ tối ưu:
     - Hiệu quả gần tuyến tính theo số thread
 
   CẤP 3 — GPU Song song (CUDA):
-    Shared Memory Tiling đạt kết quả tốt nhất:
-    - 1003 GFLOPS với N=50000
-    - Nhanh hơn CPU Serial 325x với N=10000
+    6 phiên bản kernel so sánh toàn diện:
+    - V4 (Tiled SM + SoA) đạt kết quả tốt nhất: ~796 GFLOPS tại N=50000
+    - Nhanh hơn CPU Serial 356x với N=10000
+    - Progression rõ ràng: mỗi phiên bản thêm đúng 1 kỹ thuật tối ưu
 
   Bài học quan trọng:
     1. Kiến trúc bộ nhớ là yếu tố quan trọng nhất trong HPC
-    2. Block size tối ưu (512) cần benchmark thực tế, không thể lý thuyết
-    3. "Fast Math" không phải luôn nhanh hơn — phụ thuộc workload
-    4. GPU phù hợp tuyệt vời với bài toán hoàn toàn song song
-    5. Thuật toán tốt hơn phần cứng: BH O(N log N) > Serial O(N²)
+    2. GTX 1650 bị bandwidth-bound, không compute-bound
+       → Shared Memory Tiling giúp nhiều, Fast Math không giúp
+    3. Template TILE (V4) tốt hơn runtime TILE (V3) ~1%
+       do compiler tối ưu tốt hơn khi biết kích thước tại compile-time
+    4. SoA layout nhất quán: CPU dùng để cache-friendly,
+       GPU dùng để coalesced memory access
+    5. Thuật toán tốt hơn phần cứng: BH O(N log N) >> Serial O(N²)
+    6. CLI thống nhất: cả CPU (OpenMP) và GPU (CUDA)
+       đều hỗ trợ -N, -steps, -csv tương tự nhau
 
 ================================================================
   HẾT BÁO CÁO
