@@ -34,7 +34,7 @@ CHAY:
   ./nbody verify     -N 2000              -- Kiem tra chinh xac
   ./nbody benchmark  -N 5000 -steps 30    -- Do speedup
   ./nbody simulate   -N 1000 -init galaxy -- Mo phong galaxy
-  ./nbody compare    -N 3000 -threads 8   -- So sanh 3 chien luoc
+  ./nbody compare    -N 10000 -threads 12   -- So sanh 3 chien luoc
 
 BAO CAO LAN 1 (OpenMP):
   - physics_serial.c  la baseline

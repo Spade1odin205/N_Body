@@ -27,9 +27,10 @@ static void print_usage(const char *prog) {
     printf("Su dung: %s <che_do> [tuy_chon]\n\n", prog);
     printf("Che do:\n");
     printf("  benchmark  -- Do speedup voi nhieu muc thread\n");
+    printf("  benchmark2 -- So sanh Tang toc Thuat toan vs Phan cung\n");
     printf("  simulate   -- Mo phong truc quan ASCII\n");
     printf("  verify     -- Kiem tra serial == parallel\n");
-    printf("  compare    -- So sanh 3 chien luoc song song hoa\n\n");
+    printf("  compare    -- So sanh 4 chien luoc song song hoa\n\n");
     printf("Tuy chon:\n");
     printf("  -N <so>        So hat (mac dinh: %d)\n", DEFAULT_N);
     printf("  -steps <so>    So buoc (mac dinh: %d)\n", DEFAULT_STEPS);
@@ -48,12 +49,21 @@ static void mode_benchmark(int N, int steps, const char *csv_file) {
     printf("  OpenMP %d | Max threads: %d\n", _OPENMP, omp_get_max_threads());
     printf("=====================================================\n");
 
-    int thread_counts[] = {1, 2, 4, 8, 16};
-    int num_tests = 5;
     int max_t = omp_get_max_threads();
-    /* Giu lai cac muc thread <= max_t * 2 */
-    while (num_tests > 1 && thread_counts[num_tests-1] > max_t * 2)
-        num_tests--;
+    int base_counts[] = {1, 2, 4, 8, 16, 32, 64};
+    int thread_counts[10];
+    int num_tests = 0;
+    
+    for (int i = 0; i < 7; i++) {
+        if (base_counts[i] < max_t) {
+            thread_counts[num_tests++] = base_counts[i];
+        } else {
+            if (num_tests == 0 || thread_counts[num_tests-1] != max_t) {
+                thread_counts[num_tests++] = max_t;
+            }
+            break;
+        }
+    }
 
     int N_arr[4]; int n_arr = 0;
     if (N != DEFAULT_N) {
@@ -155,11 +165,11 @@ static void mode_verify(int N) {
 }
 
 /* ----------------------------------------------------------------
- *  COMPARE -- so sanh 3 chien luoc song song hoa
+ *  COMPARE -- so sanh 4 chien luoc song song hoa
  * ---------------------------------------------------------------- */
 static void mode_compare(int N, int nthreads) {
     printf("\n[COMPARE] N=%d, threads=%d\n", N, nthreads);
-    printf("So sanh 3 chien luoc song song hoa:\n");
+    printf("So sanh 4 chien luoc song song hoa:\n");
     printf("---------------------------------------------\n");
 
     ParticleSystem *sys = particle_create(N);
@@ -195,9 +205,76 @@ static void mode_compare(int N, int nthreads) {
               physics_compute_forces_omp_atomic(sys, nthreads));
     BENCH_ONE("3. Private buffer (khuyên dùng)",
               physics_compute_forces_omp(sys, nthreads));
+    BENCH_ONE("4. Barnes-Hut + Private buffer",
+              physics_compute_forces_bh(sys, nthreads));
 
 #undef BENCH_ONE
     printf("---------------------------------------------\n");
+    particle_free(sys);
+}
+
+/* ----------------------------------------------------------------
+ *  BENCHMARK V2 -- So sánh Tăng tốc thuật toán vs Tăng tốc phần cứng
+ * ---------------------------------------------------------------- */
+static void mode_benchmark_v2(int N, int nthreads) {
+    printf("\n[BENCHMARK V2] N=%d, threads=%d\n", N, nthreads);
+    printf("Phân tích: Tăng tốc thuật toán (Barnes-Hut) vs Tăng tốc phần cứng (OpenMP)\n");
+    printf("-----------------------------------------------------------------------\n");
+
+    ParticleSystem *sys = particle_create(N);
+    if (!sys) return;
+    const int REP = 3;
+    
+    double t_serial_base = 1e18;
+    double t_serial_bh = 1e18;
+    double t_parallel_base = 1e18;
+    double t_parallel_bh = 1e18;
+    
+    // 1. Base O(N^2) (Thuật toán gốc - 1 luồng)
+    for (int r = 0; r < REP; r++) {
+        particle_init_random(sys, 42);
+        double t0 = get_wall_time();
+        physics_compute_forces_serial(sys);
+        double t1 = get_wall_time();
+        if ((t1-t0) < t_serial_base) t_serial_base = t1-t0;
+    }
+    printf("  1. Serial Base O(N^2)       : %.4f s (Baseline)\n", t_serial_base);
+    
+    // 2. Base Barnes-Hut (Thuật toán BH - 1 luồng)
+    for (int r = 0; r < REP; r++) {
+        particle_init_random(sys, 42);
+        double t0 = get_wall_time();
+        physics_compute_forces_bh(sys, 1);
+        double t1 = get_wall_time();
+        if ((t1-t0) < t_serial_bh) t_serial_bh = t1-t0;
+    }
+    printf("  2. Serial Barnes-Hut        : %.4f s (Algorithmic Speedup: %.2fx)\n", 
+            t_serial_bh, t_serial_base / t_serial_bh);
+
+    // 3. Parallel O(N^2) (Thuật toán gốc - Đa luồng)
+    for (int r = 0; r < REP; r++) {
+        particle_init_random(sys, 42);
+        double t0 = get_wall_time();
+        physics_compute_forces_omp(sys, nthreads);
+        double t1 = get_wall_time();
+        if ((t1-t0) < t_parallel_base) t_parallel_base = t1-t0;
+    }
+    printf("  3. Parallel Base O(N^2)     : %.4f s (Parallel Speedup vs 1: %.2fx)\n", 
+            t_parallel_base, t_serial_base / t_parallel_base);
+
+    // 4. Parallel Barnes-Hut (Thuật toán BH - Đa luồng)
+    for (int r = 0; r < REP; r++) {
+        particle_init_random(sys, 42);
+        double t0 = get_wall_time();
+        physics_compute_forces_bh(sys, nthreads);
+        double t1 = get_wall_time();
+        if ((t1-t0) < t_parallel_bh) t_parallel_bh = t1-t0;
+    }
+    printf("  4. Parallel Barnes-Hut      : %.4f s (Parallel Speedup vs 2: %.2fx)\n", 
+            t_parallel_bh, t_serial_bh / t_parallel_bh);
+            
+    printf("-----------------------------------------------------------------------\n");
+    printf("=> TỔNG TỐC ĐỘ (Thuật toán + Phần cứng): %.2fx nhanh hơn Baseline!\n", t_serial_base / t_parallel_bh);
     particle_free(sys);
 }
 
@@ -228,6 +305,7 @@ int main(int argc, char *argv[]) {
            argv[1], N, steps, nthreads);
 
     if      (!strcmp(argv[1],"benchmark")) mode_benchmark(N, steps, csvfile);
+    else if (!strcmp(argv[1],"benchmark2")) mode_benchmark_v2(N, nthreads);
     else if (!strcmp(argv[1],"simulate"))  mode_simulate(N, steps, nthreads, model, save);
     else if (!strcmp(argv[1],"verify"))    mode_verify(N);
     else if (!strcmp(argv[1],"compare"))   mode_compare(N, nthreads);

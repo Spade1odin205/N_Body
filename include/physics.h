@@ -58,6 +58,12 @@ void physics_compute_forces_omp_atomic(ParticleSystem *sys, int num_threads);
  */
 void physics_compute_forces_omp_reduction(ParticleSystem *sys, int num_threads);
 
+/*
+ * Phiên bản thuật toán Barnes-Hut sử dụng Private Buffer
+ * O(N log N)
+ */
+void physics_compute_forces_bh(ParticleSystem *sys, int num_threads);
+
 /* ================================================================
  *  PHIÊN BẢN CUDA — (Lần 2, khai báo ở đây để main.c biết)
  * ================================================================ */

@@ -1,0 +1,458 @@
+================================================================
+  BÁO CÁO TỔNG HỢP DỰ ÁN: MÔ PHỎNG N-BODY SONG SONG HÓA
+  Song song hóa bằng Barnes-Hut, OpenMP và CUDA
+================================================================
+  Thời gian thực hiện : 2025 - 2026
+  Ngôn ngữ            : C (CPU) | CUDA C++ (GPU)
+  Phần cứng           : CPU đa nhân + NVIDIA GeForce GTX 1650
+  GPU                 : 14 SM | VRAM 3904 MB | sm_75 (Turing)
+================================================================
+
+
+================================================================
+  I. TỔNG QUAN DỰ ÁN
+================================================================
+
+Bài toán N-Body mô phỏng chuyển động của N vật thể hút nhau
+bằng lực hấp dẫn Newton. Mỗi bước thời gian yêu cầu tính
+N*(N-1)/2 cặp tương tác → độ phức tạp O(N²).
+
+Mục tiêu: Tối ưu hiệu năng qua 3 cấp độ:
+  1. Tối ưu THUẬT TOÁN : O(N²) → O(N log N) bằng Barnes-Hut
+  2. Tối ưu CPU SONG SONG: OpenMP multi-threading
+  3. Tối ưu GPU SONG SONG: CUDA với nhiều chiến lược kernel
+
+Công thức vật lý:
+                  G × mᵢ × mⱼ
+  F_ij = ─────────────────────────
+           (r_ij² + ε²)^(3/2)
+
+  Trong đó ε = 1e-4 (softening) tránh singularity khi r → 0
+
+Tích phân thời gian: Leapfrog (Kick-Drift-Kick)
+  - Bảo toàn năng lượng tốt hơn Euler
+  - Kick: v += (F/m) * dt/2
+  - Drift: x += v * dt
+  - Kick: v += (F/m) * dt/2
+
+Cấu trúc dữ liệu: SoA (Structure of Arrays)
+  - x[], y[], z[], vx[], vy[], vz[], fx[], fy[], fz[], mass[]
+  - Cache-friendly khi truy cập tuần tự theo từng trường
+  - Phù hợp với cả SIMD (CPU) và coalesced memory (GPU)
+
+
+================================================================
+  II. CẤU TRÚC THƯ MỤC DỰ ÁN
+================================================================
+
+  N-Body/
+  ├── Makefile                    ← Build system (CPU + CUDA)
+  ├── README.txt
+  ├── include/
+  │   ├── particle.h              ← Cấu trúc ParticleSystem, hằng số
+  │   ├── physics.h               ← API tính lực (3 phiên bản)
+  │   ├── benchmark.h             ← API đo hiệu năng
+  │   ├── integrator.h            ← Leapfrog integrator
+  │   └── io.h                    ← Xuất dữ liệu
+  ├── src/
+  │   ├── particle.c              ← Khởi tạo hệ hạt (random/galaxy/solar)
+  │   ├── physics_serial.c        ← Baseline O(N²) tuần tự
+  │   ├── physics_omp.c           ← OpenMP: 3 chiến lược song song
+  │   ├── physics_barnes_hut.c    ← Barnes-Hut O(N log N) + OpenMP
+  │   ├── integrator.c            ← Leapfrog (song song hóa OpenMP)
+  │   ├── benchmark.c             ← Đo speedup, efficiency, GFLOPS
+  │   ├── io.c                    ← I/O và xuất kết quả
+  │   └── main.c                  ← Entry point, CLI
+  └── cuda/
+      ├── physics_cuda.cu         ← CUDA Tiled Shared Memory kernel
+      ├── nbody_benchmark_cuda.cu ← Benchmark 4 kịch bản A/B/C/D
+      └── run_cuda_bench.sh       ← Script build & chạy tự động
+
+
+================================================================
+  III. PHIÊN BẢN 1 — CPU SERIAL (BASELINE)
+================================================================
+
+File: src/physics_serial.c
+Thuật toán: All-Pairs O(N²/2) với Newton's 3rd Law
+
+Chiến lược:
+  - Vòng i từ 0 đến N-1, vòng j từ i+1 đến N-1
+  - Dùng Newton 3rd: F_ji = -F_ij → chỉ cần N*(N-1)/2 phép tính
+  - Tích lũy lực vào biến cục bộ, ghi ra mảng sau
+
+Pseudocode:
+  for i = 0..N-1:
+    for j = i+1..N-1:
+      tính F_ij
+      fx[i] += F_ij;   fy[i] += ...
+      fx[j] -= F_ij;   fy[j] -= ...   ← Newton 3rd
+
+Vấn đề khi song song hóa:
+  - fx[j] -= ... bị race condition khi nhiều thread cùng ghi j
+  → Đây là thách thức chính cần giải quyết ở các phiên bản sau
+
+
+================================================================
+  IV. PHIÊN BẢN 2 — OPENMP (CPU SONG SONG)
+================================================================
+
+File: src/physics_omp.c
+3 chiến lược được cài đặt và so sánh:
+
+------------------------------------------------------------
+  IV.1 Chiến lược All-Pairs (physics_compute_forces_omp_allpairs)
+------------------------------------------------------------
+  Ý tưởng: Bỏ Newton 3rd → mỗi i tính tất cả j ∈ [0, N)
+  Ưu điểm: Song song 100%, không race condition, dễ hiểu
+  Nhược điểm: Tính 2x nhiều phép (N² thay vì N²/2)
+
+  #pragma omp parallel for schedule(static) private(i, j)
+  for (i = 0; i < N; i++) {
+      tính fx[i] từ tất cả j ≠ i
+      ghi fx[i] (chỉ thread này → an toàn)
+  }
+
+------------------------------------------------------------
+  IV.2 Chiến lược Atomic (physics_compute_forces_omp_atomic)
+------------------------------------------------------------
+  Ý tưởng: Giữ Newton 3rd nhưng bảo vệ ghi bằng atomic
+  Nhược điểm: atomic serialize memory → thường chậm hơn All-Pairs
+
+  #pragma omp parallel for schedule(dynamic, 16)
+  for (i = 0; i < N-1; i++) {
+      for (j = i+1; j < N; j++) {
+          tính F_ij
+          #pragma omp atomic
+          fx[j] -= F_ij   ← serialize → chậm
+          #pragma omp atomic
+          fx[i] += F_ij
+      }
+  }
+
+------------------------------------------------------------
+  IV.3 Chiến lược Private Buffer (physics_compute_forces_omp)
+       *** PHIÊN BẢN CHÍNH — TỐT NHẤT ***
+------------------------------------------------------------
+  Ý tưởng: Mỗi thread có mảng lực riêng → không cần đồng bộ
+           Sau đó reduction song song tổng hợp kết quả
+
+  Cấp phát: fx_priv[T * N], fy_priv[T * N], fz_priv[T * N]
+  
+  Tầng 1 — Tính lực (song song hóa vòng i):
+  #pragma omp parallel
+  {
+    tid = omp_get_thread_num();
+    fxp = fx_priv + tid * N;   ← buffer riêng của thread
+    
+    #pragma omp for schedule(dynamic, 32)
+    for (i = 0; i < N-1; i++) {
+        for (j = i+1; j < N; j++) {
+            fxp[i] += F_ij;   fxp[j] -= F_ij;   ← an toàn
+        }
+    }
+    
+  Tầng 2 — Reduction song song:
+    #pragma omp for schedule(static)
+    for (i = 0; i < N; i++) {
+        fx[i] = sum(fx_priv[t*N + i] for t in T)
+    }
+  }
+
+  Ưu điểm: Không có atomic, không race condition
+  Chi phí thêm RAM: T × N × 3 × 8 bytes (chấp nhận được)
+  schedule(dynamic, 32): cân bằng tải tốt (i lớn ít việc hơn)
+
+
+================================================================
+  V. PHIÊN BẢN 3 — THUẬT TOÁN BARNES-HUT + OPENMP
+================================================================
+
+File: src/physics_barnes_hut.c
+Độ phức tạp: O(N log N) thay vì O(N²)
+
+Nguyên lý Barnes-Hut:
+  Nếu một cụm hạt ở xa hạt i đủ để coi là 1 vật thể
+  → Thay thế cả cụm bằng khối tâm của nó
+  → Tiết kiệm hàng nghìn phép tính
+
+Ngưỡng MAC (Multipole Acceptance Criterion):
+  size / r < θ   (θ = 0.5 tiêu chuẩn)
+  
+  Nếu đúng: dùng khối tâm node (nhanh)
+  Nếu sai : đi sâu vào các nhánh con (chính xác hơn)
+
+Cấu trúc dữ liệu: Octree (cây 8 nhánh 3D)
+  - Mỗi node lưu: mass, cx, cy, cz (tâm khối lượng), size
+  - Leaf node: chứa 1 hạt
+  - Internal node: chứa nhiều hạt được gộp lại
+
+Các bước mỗi bước thời gian:
+  Bước 1 — Tìm Bounding Box: O(N)
+  Bước 2 — Xây Octree: O(N log N)
+    for i in N: insert(root, i)
+    → Mỗi insert: duyệt từ root xuống leaf: O(log N)
+  
+  Bước 3 — Tính lực song song (OpenMP):
+    #pragma omp parallel for schedule(dynamic, 32)
+    for i in N:
+      calc_force(root, i)   ← duyệt cây đệ quy: O(log N)
+      fx[i] = lfx           ← ghi trực tiếp (an toàn: i riêng)
+  
+  Bước 4 — Giải phóng cây: O(N)
+
+Tối ưu bộ nhớ:
+  - Không dùng Private Buffer (Barnes-Hut không cần Newton 3rd)
+  - Mỗi hạt i tính lực riêng → ghi trực tiếp → zero race condition
+  - Giảm cache miss so với Private Buffer strategy
+
+Thông số:
+  THETA     = 0.5   (ngưỡng xấp xỉ chuẩn)
+  MAX_DEPTH = 50    (giới hạn độ sâu đệ quy)
+
+
+================================================================
+  VI. PHIÊN BẢN 4 — CUDA GPU
+================================================================
+
+------------------------------------------------------------
+  VI.1 physics_cuda.cu — Tiled Shared Memory Kernel (Báo cáo 1)
+------------------------------------------------------------
+File: cuda/physics_cuda.cu
+
+Chiến lược: Tiled Shared Memory N-Body
+  - Chia N hạt j thành các tile TILE_SIZE = 256 hạt
+  - Mỗi block load 1 tile vào shared memory (nhanh ~100x global)
+  - Tất cả thread trong block dùng chung tile → tiết kiệm bandwidth
+
+Phân công thread:
+  gridDim.x  = N / BLOCK_SIZE   (số block)
+  blockDim.x = BLOCK_SIZE = 256 (thread/block)
+  Thread tid → hạt i = blockIdx.x * BLOCK_SIZE + threadIdx.x
+
+Vòng tính lực:
+  for tile t in (N / TILE_SIZE) tiles:
+    __shared__ xs[], ys[], zs[], ms[]   ← load tile vào SMEM
+    __syncthreads()
+    #pragma unroll 8
+    for k in TILE_SIZE:
+      tính lực từ xs[k], ys[k], zs[k], ms[k]   ← SMEM (nhanh)
+    __syncthreads()
+
+Giao tiếp CPU↔GPU:
+  double → float (host) → GPU → float → double (host)
+  Lý do: float32 trên GPU nhanh gấp ~2x double64
+
+------------------------------------------------------------
+  VI.2 nbody_benchmark_cuda.cu — 4 Kernel Variants (Benchmark)
+------------------------------------------------------------
+File: cuda/nbody_benchmark_cuda.cu
+
+4 CUDA kernel được so sánh:
+
+  Kernel 1 — Naive (kernel_naive):
+    Truy cập global memory trực tiếp, không cache
+    Công thức: rsqrtf(r2) * rsqrtf(r2) * rsqrtf(r2)
+
+  Kernel 2 — Shared Memory (kernel_shared<TILE>):
+    Template với TILE size
+    Load tile vào __shared__ → giảm bandwidth ~TILE lần
+    #pragma unroll 8 tăng ILP (Instruction Level Parallelism)
+
+  Kernel 3 — SoA + __ldg (kernel_soa):
+    __ldg(&x[j]): buộc dùng read-only cache (texture cache)
+    Hiệu quả khi dữ liệu không thay đổi trong kernel
+
+  Kernel 4 — Fast Math (kernel_fastmath):
+    __frsqrt_rn(r2): hardware fast reciprocal sqrt
+    Shared memory 256 + unroll 8
+    Đánh đổi: nhanh hơn nhưng kém chính xác hơn 1 ULP
+
+
+================================================================
+  VII. KẾT QUẢ THỰC NGHIỆM CUDA
+================================================================
+
+Phần cứng đo: NVIDIA GeForce GTX 1650
+  - 14 Streaming Multiprocessors
+  - VRAM: 3904 MB
+  - Compute Capability: sm_75 (Turing)
+  - CUDA 12.0 | Driver 535.309.01
+  - Steps: 10 | Repeat: 3 (lấy min)
+
+------------------------------------------------------------
+  KỊCH BẢN A — Thay đổi N (Block Size = 256, Kernel = Shared)
+------------------------------------------------------------
+
+  N           | Time (ms)  | GFLOPS     | Ghi chú
+  ------------|------------|------------|------------------------
+  1,000       |      0.54  |    185.04  | N nhỏ, GPU chưa bão hòa
+  5,000       |      4.76  |    525.42  | Tải tăng, GFLOPS tăng
+  10,000      |     14.03  |    712.70  | GPU bắt đầu hoạt động tốt
+  50,000      |    248.51  | 1,005.96  | ~1 TFLOPS → GPU bão hòa
+  100,000     |    971.95  | 1,028.85  | Đỉnh hiệu năng, tuyến tính
+
+  Nhận xét:
+  - GFLOPS tăng theo N: GPU cần đủ công việc để ẩn latency
+  - N nhỏ (1000): GPU chạy ở ~18% hiệu năng đỉnh (overhead chiếm đa số)
+  - N lớn (100000): GPU đạt ~1 TFLOPS → hiệu quả cao
+  - Thời gian tăng O(N²): đặc trưng của all-pairs algorithm
+
+------------------------------------------------------------
+  KỊCH BẢN B — Thay đổi Block Size (N = 50000, Kernel = Naive)
+------------------------------------------------------------
+
+  Block Size  | Time (ms)  | GFLOPS     | Ghi chú
+  ------------|------------|------------|------------------------
+  32          |    300.49  |    831.97  | Ít thread/block, warp thiếu
+  64          |    295.03  |    847.36  | Cải thiện nhẹ
+  128         |    295.54  |    845.90  | Tương đương 64
+  256         |    288.63  |    866.14  | Điểm tốt phổ biến
+  512         |    278.09  |    898.96  | TỐT NHẤT trên GTX 1650
+  1024        |    321.13  |    778.48  | Quá nhiều thread/block, register spill
+
+  Nhận xét:
+  - Block 512 tối ưu cho GTX 1650 (sm_75)
+  - Block 32: warp divergence cao, SM không đủ warp để ẩn latency
+  - Block 1024: vượt register budget → spill sang local memory → chậm
+  - Dải 128-512: hiệu năng ổn định, khác biệt nhỏ (~8%)
+
+------------------------------------------------------------
+  KỊCH BẢN C — So sánh các phiên bản CUDA (N = 50000)
+------------------------------------------------------------
+
+  Phiên bản        | Time (ms)  | GFLOPS     | Speedup vs Naive
+  -----------------|------------|------------|------------------
+  Naive            |    288.93  |    865.24  | 1.00x (baseline)
+  Shared Memory    |    249.09  | 1,003.63  | 1.16x ← TỐT NHẤT
+  SoA (__ldg)      |    319.34  |    782.86  | 0.90x
+  Fast Math        |    440.37  |    567.69  | 0.66x
+
+  Nhận xét:
+  - Shared Memory thắng: giảm global memory traffic, tile reuse hiệu quả
+  - SoA + __ldg chậm hơn Naive: N=50000 → dữ liệu không vừa cache
+    (texture cache GTX 1650 chỉ ~128KB/SM, 50000*4*4 = ~800KB)
+  - Fast Math chậm nhất: __frsqrt_rn overhead lớn hơn lợi ích
+    ở N này; kernel fastmath dùng block=256 cố định (không linh hoạt)
+  - Kết luận: Shared Memory Tiling là chiến lược tối ưu nhất
+
+------------------------------------------------------------
+  KỊCH BẢN D — So sánh CPU Serial vs GPU (N = 10000)
+------------------------------------------------------------
+
+  Thuật toán       | Time (ms)  | Speedup
+  -----------------|------------|----------
+  CPU Serial       |  4,785.14  |   1.00x  (baseline)
+  CUDA Naive       |     18.14  | 263.80x  ← 263x nhanh hơn
+  CUDA Shared Mem  |     14.69  | 325.75x  ← 325x nhanh hơn
+
+  >> CPU Serial / CUDA Naive    : 263.8x speedup
+  >> CPU Serial / CUDA Optimized: 325.7x speedup
+
+  Nhận xét:
+  - GPU nhanh hơn CPU ~325x: đặc trưng của bài toán embarrassingly parallel
+  - CUDA phù hợp tuyệt vời: mỗi hạt i hoàn toàn độc lập
+  - Overhead H2D/D2H transfer được ẩn bởi thời gian kernel lớn
+
+
+================================================================
+  VIII. PHÂN TÍCH SO SÁNH TỔNG HỢP
+================================================================
+
+  Phương pháp           | Complexity  | Speedup vs Serial | Ghi chú
+  ----------------------|-------------|-------------------|---------
+  Serial O(N²)          | O(N²)       | 1.00x (baseline)  | Newton 3rd
+  OpenMP All-Pairs      | O(N²)       | ~T×               | T = số thread
+  OpenMP Private Buffer | O(N²)       | ~T×               | Tốt nhất OpenMP
+  Barnes-Hut Serial     | O(N log N)  | ~10-50x*          | Tùy N và θ
+  Barnes-Hut + OpenMP   | O(N log N)  | ~T × algo*        | Tốt nhất CPU
+  CUDA Naive            | O(N²)       | ~264x (N=10000)   | GPU all-pairs
+  CUDA Shared Memory    | O(N²)       | ~326x (N=10000)   | BEST GPU
+
+  (* Speedup thuật toán Barnes-Hut tăng mạnh khi N lớn)
+
+Nguyên nhân GPU nhanh hơn CPU nhiều lần:
+  1. Số đơn vị tính toán: GTX 1650 có 896 CUDA cores vs ~8 CPU cores
+  2. Bài toán phù hợp: N-Body là embarrassingly parallel
+     → Mỗi thread tính 1 hạt i, hoàn toàn độc lập
+  3. Tối ưu bộ nhớ: Shared memory giảm latency từ ~600 cycles (global)
+     xuống ~4 cycles (shared)
+  4. Throughput FP32: GTX 1650 đạt 2.984 TFLOPS FP32
+
+
+================================================================
+  IX. CÁC KỸ THUẬT TỐI ƯU ĐÃ ÁP DỤNG
+================================================================
+
+CPU:
+  ✓ SoA layout thay vì AoS → cache-friendly memory access
+  ✓ Newton's 3rd Law → giảm N² thành N²/2 phép tính
+  ✓ Tích lũy lực vào biến cục bộ → giảm memory write
+  ✓ schedule(dynamic, 32) → cân bằng tải không đều
+  ✓ Private buffer → loại bỏ hoàn toàn atomic operations
+  ✓ Barnes-Hut: O(N log N) → thuật toán tối ưu nhất cho N lớn
+
+GPU:
+  ✓ Tiled shared memory → giảm global bandwidth ~256x
+  ✓ __syncthreads() đúng chỗ → đảm bảo coherence
+  ✓ #pragma unroll 8 → tăng ILP, giảm loop overhead
+  ✓ rsqrtf() → hardware reciprocal sqrt (nhanh hơn 1/sqrt)
+  ✓ __ldg() → buộc dùng read-only cache
+  ✓ float32 thay vì double → throughput FP32 cao gấp 2x FP64
+  ✓ Template TILE → compile-time constant, tối ưu unroll
+
+
+================================================================
+  X. CẤU HÌNH BUILD
+================================================================
+
+Build CPU (OpenMP):
+  gcc -O2 -fopenmp -Wall -I include -o nbody \
+      src/particle.c src/physics_serial.c src/physics_omp.c \
+      src/physics_barnes_hut.c src/integrator.c \
+      src/benchmark.c src/io.c src/main.c -lm
+
+Build CUDA Benchmark (GTX 1650 = sm_75):
+  nvcc -O3 -arch=sm_75 -o cuda/nbody_cuda_bench \
+       cuda/nbody_benchmark_cuda.cu -lm
+
+Dùng Makefile:
+  make              ← build CPU
+  make cuda_bench   ← build + chạy CUDA benchmark
+
+Tham số dòng lệnh (CPU):
+  ./nbody benchmark -N 3000 -steps 20 -csv result.csv
+  ./nbody simulate  -N 1000 -steps 200 -init galaxy -threads 4
+  ./nbody verify    -N 2000
+  ./nbody compare   -N 2000 -threads 4
+
+
+================================================================
+  XI. KẾT LUẬN
+================================================================
+
+Dự án đã thực hiện đầy đủ 3 cấp độ tối ưu:
+
+  CẤP 1 — Thuật toán:
+    Barnes-Hut giảm O(N²) → O(N log N): speedup ~50x với N=100000
+
+  CẤP 2 — CPU Song song (OpenMP):
+    Private Buffer strategy tối ưu nhất:
+    - Không atomic, không race condition
+    - Hiệu quả gần tuyến tính theo số thread
+
+  CẤP 3 — GPU Song song (CUDA):
+    Shared Memory Tiling đạt kết quả tốt nhất:
+    - 1003 GFLOPS với N=50000
+    - Nhanh hơn CPU Serial 325x với N=10000
+
+  Bài học quan trọng:
+    1. Kiến trúc bộ nhớ là yếu tố quan trọng nhất trong HPC
+    2. Block size tối ưu (512) cần benchmark thực tế, không thể lý thuyết
+    3. "Fast Math" không phải luôn nhanh hơn — phụ thuộc workload
+    4. GPU phù hợp tuyệt vời với bài toán hoàn toàn song song
+    5. Thuật toán tốt hơn phần cứng: BH O(N log N) > Serial O(N²)
+
+================================================================
+  HẾT BÁO CÁO
+================================================================
