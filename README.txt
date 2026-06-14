@@ -61,7 +61,7 @@ CHAY CUDA (6 phien ban kernel):
 
 KET QUA CHINH (GTX 1650, N=50000):
   V4 nhanh nhat: 314ms, ~796 GFLOPS, 1.18x vs Naive
-  CPU vs GPU (N=10000): V1=250x, V4=356x nhanh hon CPU Serial
+  CPU vs GPU (N=10000): V1=250x, V4=356x nhanh hon CPU Sequential
 
 GPU:  NVIDIA GeForce GTX 1650 (sm_75 / Turing)
       14 SM | VRAM 3904 MB | 896 CUDA cores

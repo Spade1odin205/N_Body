@@ -196,7 +196,7 @@ static void mode_compare(int N, int nthreads) {
         double t1 = get_wall_time();
         if ((t1-t0) < t_serial) t_serial = t1-t0;
     }
-    printf("  %-28s: %.4f s  (1.00x) <-- baseline\n", "Serial", t_serial);
+    printf("  %-28s: %.4f s  (1.00x) <-- baseline\n", "Sequential", t_serial);
     t_serial = t_serial;  /* suppress warning */
 
     BENCH_ONE("1. All-pairs OMP schedule(static)",
@@ -238,7 +238,7 @@ static void mode_benchmark_v2(int N, int nthreads) {
         double t1 = get_wall_time();
         if ((t1-t0) < t_serial_base) t_serial_base = t1-t0;
     }
-    printf("  1. Serial Base O(N^2)       : %.4f s (Baseline)\n", t_serial_base);
+    printf("  1. Sequential Base O(N^2)  : %.4f s (Baseline)\n", t_serial_base);
     
     // 2. Base Barnes-Hut (Thuật toán BH - 1 luồng)
     for (int r = 0; r < REP; r++) {
@@ -248,7 +248,7 @@ static void mode_benchmark_v2(int N, int nthreads) {
         double t1 = get_wall_time();
         if ((t1-t0) < t_serial_bh) t_serial_bh = t1-t0;
     }
-    printf("  2. Serial Barnes-Hut        : %.4f s (Algorithmic Speedup: %.2fx)\n", 
+    printf("  2. Sequential Barnes-Hut   : %.4f s (Algorithmic Speedup: %.2fx)\n", 
             t_serial_bh, t_serial_base / t_serial_bh);
 
     // 3. Parallel O(N^2) (Thuật toán gốc - Đa luồng)

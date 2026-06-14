@@ -66,7 +66,7 @@ BenchTable benchmark_run(int N, int steps,
     r0->speedup     = 1.0; r0->efficiency = 100.0;
     r0->gflops      = calc_gflops(N, steps, best_serial);
 
-    printf("  O(N^2) Serial | %7.4f s | (Baseline cũ)           | %.2f GFLOPS\n",
+    printf("  O(N^2) Sequential | %7.4f s | (Baseline cu)           | %.2f GFLOPS\n",
            best_serial, r0->gflops);
 
     /* ---- Đo 1 luồng Barnes-Hut ---- */
@@ -91,7 +91,7 @@ BenchTable benchmark_run(int N, int steps,
     r1->efficiency  = 100.0;
     r1->gflops      = calc_gflops(N, steps, best_bh_serial);
 
-    printf("  BH Serial 1T  | %7.4f s | Speedup (Algo): %5.2fx | (Baseline mới)\n",
+    printf("  BH Sequential 1T  | %7.4f s | Speedup (Algo): %5.2fx | (Baseline moi)\n",
            best_bh_serial, r1->speedup);
 
     /* ---- Do song song voi nhieu muc thread (Barnes-Hut) ---- */

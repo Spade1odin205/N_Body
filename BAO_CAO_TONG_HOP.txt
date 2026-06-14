@@ -224,16 +224,16 @@ Phần cứng đo: CPU đa nhân
 
   Phương pháp              | Time (s)  | Speedup   | Eff%  | GFLOPS
   -------------------------|-----------|-----------|-------|--------
-  O(N²) Serial (baseline)  |  3.1907   |   1.00x   | 100%  |   3.13
-  BH Serial  1 thread      |  1.3738   |   2.32x*  | 100%  |   7.28
+  O(N²) Sequential (baseline)  |  3.1907   |   1.00x   | 100%  |   3.13
+  BH Sequential  1 thread     |  1.3738   |   2.32x*  | 100%  |   7.28
   BH Parallel  1 thread    |  1.4229   |   0.97x   |  97%  |   7.03
   BH Parallel  2 threads   |  0.7407   |   1.85x   |  93%  |  13.50
   BH Parallel  4 threads   |  0.3747   |   3.67x   |  92%  |  26.69
   BH Parallel  8 threads   |  0.2413   |   5.69x   |  71%  |  41.44  ← TỐT NHẤT
   BH Parallel 12 threads   |  0.3299   |   4.16x   |  35%  |  30.31
 
-  (* Speedup thuật toán: BH Serial so với O(N²) Serial = 2.32x)
-  (Speedup phần cứng: BH Parallel so với BH Serial 1T)
+  (* Speedup thuật toán: BH Sequential so với O(N²) Sequential = 2.32x)
+  (Speedup phần cứng: BH Parallel so với BH Sequential 1T)
 
 Nhận xét:
   - Barnes-Hut (1T) nhanh hơn O(N²) 2.32x: nhờ O(N log N) vs O(N²)
@@ -254,7 +254,7 @@ Amdahl's Law (s = 5% phần tuần tự):
   ∞       |  20.00x   |   —
 
 Tổng speedup kết hợp (Thuật toán + Phần cứng):
-  O(N²) Serial → BH 8 threads: 3.1907 / 0.2413 = 13.22x nhanh hơn
+  O(N²) Sequential → BH 8 threads: 3.1907 / 0.2413 = 13.22x nhanh hơn
 
 ================================================================
   VI. PHIÊN BẢN 4 — CUDA GPU
@@ -386,12 +386,12 @@ Phần cứng đo: NVIDIA GeForce GTX 1650
   - Thời gian tăng O(N²): đặc trưng của all-pairs algorithm
 
 ------------------------------------------------------------
-  KỊCH BẢN D -- So sánh CPU Serial vs GPU (N = 10000)
+  KỊCH BẢN D -- So sánh CPU Sequential vs GPU (N = 10000)
 ------------------------------------------------------------
 
   Thuật toán              | Time (ms)  | Speedup
   ------------------------|------------|----------
-  CPU Serial              |  4,825.87  |   1.00x  (baseline)
+  CPU Sequential          |  4,825.87  |   1.00x  (baseline)
   CUDA V1 Naive           |     19.31  | 249.93x  ← 250x nhanh hơn
   CUDA V4 Tiled SM+SoA   |     13.57  | 355.63x  ← 356x nhanh hơn
 
@@ -409,14 +409,14 @@ Phần cứng đo: NVIDIA GeForce GTX 1650
   VIII. PHÂN TÍCH SO SÁNH TỔNG HỢP
 ================================================================
 
-  Phương pháp             | Complexity  | Speedup vs Serial | Ghi chú
-  ------------------------|-------------|-------------------|---------
-  Serial O(N²)            | O(N²)       | 1.00x (baseline)  | Newton 3rd
+  Phương pháp             | Complexity  | Speedup vs Sequential | Ghi chú
+  ------------------------|-------------|----------------------|---------
+  Sequential O(N²)        | O(N²)       | 1.00x (baseline)     | Newton 3rd
   OpenMP All-Pairs        | O(N²)       | ~T×               | T = số thread
   OpenMP Private Buffer   | O(N²)       | ~T×               | Tốt nhất OpenMP
-  Barnes-Hut Serial       | O(N log N)  | ~10-50x*          | Tùy N và θ
+  Barnes-Hut Sequential  | O(N log N)  | ~10-50x*             | Tùy N và θ
   Barnes-Hut + OpenMP     | O(N log N)  | ~T × algo*        | Tốt nhất CPU
-  CUDA V1 Naive           | O(N²)       | ~250x (N=10000)   | GPU all-pairs
+  Barnes-Hut + OpenMP (8T) | O(N log N)  | ~13x (N=10000)       | Tốt nhất CPU
   CUDA V4 Tiled SM + SoA  | O(N²)       | ~356x (N=10000)   | BEST GPU
 
   (* Speedup thuật toán Barnes-Hut tăng mạnh khi N lớn)
@@ -502,7 +502,7 @@ Dự án đã thực hiện đầy đủ 3 cấp độ tối ưu:
   CẤP 3 — GPU Song song (CUDA):
     6 phiên bản kernel so sánh toàn diện:
     - V4 (Tiled SM + SoA) đạt kết quả tốt nhất: ~796 GFLOPS tại N=50000
-    - Nhanh hơn CPU Serial 356x với N=10000
+    - Nhanh hơn CPU Sequential 356x với N=10000
     - Progression rõ ràng: mỗi phiên bản thêm đúng 1 kỹ thuật tối ưu
 
   Bài học quan trọng:
@@ -513,7 +513,7 @@ Dự án đã thực hiện đầy đủ 3 cấp độ tối ưu:
        do compiler tối ưu tốt hơn khi biết kích thước tại compile-time
     4. SoA layout nhất quán: CPU dùng để cache-friendly,
        GPU dùng để coalesced memory access
-    5. Thuật toán tốt hơn phần cứng: BH O(N log N) >> Serial O(N²)
+    5. Thuật toán tốt hơn phần cứng: BH O(N log N) >> Sequential O(N²)
     6. CLI thống nhất: cả CPU (OpenMP) và GPU (CUDA)
        đều hỗ trợ -N, -steps, -csv tương tự nhau
 

@@ -299,7 +299,7 @@ static double measure(int N,int version,int steps,unsigned seed){
 }
 
 /* ============================================================
- *  CPU Serial (cho so sanh)
+ *  CPU Sequential (cho so sanh)
  * ============================================================ */
 static double cpu_serial(int N,int steps){
     float *x=(float*)malloc(N*sizeof(float)),*y=(float*)malloc(N*sizeof(float)),*z=(float*)malloc(N*sizeof(float));
@@ -410,7 +410,7 @@ static void scenario_scale_N(int max_N, int steps){
 }
 
 /* ============================================================
- *  KICH BAN D: CPU Serial vs GPU (N tuy chinh)
+ *  KICH BAN D: CPU Sequential vs GPU (N tuy chinh)
  * ============================================================ */
 static void scenario_cpu_vs_gpu(int N, int steps){
     printf("\n");sep(68);
@@ -422,7 +422,7 @@ static void scenario_cpu_vs_gpu(int N, int steps){
     double t_cpu=cpu_serial(N,steps);
     double t_v1 =measure(N,1,steps,42);
     double t_v4 =measure(N,4,steps,42);
-    printf("  %-30s| %-14.2f| %-10.2f\n","CPU Serial (baseline)",t_cpu*1000.0,1.0);
+    printf("  %-30s| %-14.2f| %-10.2f\n","CPU Sequential (baseline)",t_cpu*1000.0,1.0);
     printf("  %-30s| %-14.2f| %-10.2f\n","CUDA V1 Naive",t_v1*1000.0,t_cpu/t_v1);
     printf("  %-30s| %-14.2f| %-10.2f\n","CUDA V4 Tiled SM+SoA (best)",t_v4*1000.0,t_cpu/t_v4);
     sep(68);
@@ -451,7 +451,7 @@ static void print_usage(const char *prog){
     printf("Che do:\n");
     printf("  benchmark  -- So sanh 6 phien ban CUDA (Kich ban C)\n");
     printf("  scale      -- Scale N voi kernel tot nhat V4 (Kich ban A)\n");
-    printf("  cpugpu     -- CPU Serial vs CUDA V1/V4 (Kich ban D)\n");
+    printf("  cpugpu     -- CPU Sequential vs CUDA V1/V4 (Kich ban D)\n");
     printf("  all        -- Chay tat ca 3 che do (mac dinh)\n");
     printf("\nTuy chon:\n");
     printf("  -N <so>       So hat (mac dinh: 50000)\n");
